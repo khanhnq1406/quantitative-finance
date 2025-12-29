@@ -7,14 +7,20 @@ import {
   Holdings,
   Price,
   Prices,
+  RegimeFactors,
   TargetWeights,
 } from './mpt.type';
 import { DEFAULT_CONFIG, END, PORTFOLIO_CONFIG, START } from './mpt.const';
+import { DataManager } from './providers';
 
 const yahoo = new YahooFinance({
   suppressNotices: ['ripHistorical'],
 });
 
+/**
+ * Legacy fetchPrices using Yahoo Finance directly
+ * @deprecated Use DataManager instead for better provider support
+ */
 export async function fetchPrices(symbol: string): Promise<Price[]> {
   console.log(`Downloading ${symbol}...`);
   const res = await yahoo.chart(symbol, {
@@ -26,6 +32,28 @@ export async function fetchPrices(symbol: string): Promise<Price[]> {
   return (res.quotes || [])
     .filter((q) => q.close !== null && q.close > 0)
     .map((q) => ({ date: q.date, close: q.close! }));
+}
+
+/**
+ * Create a DataManager instance with configurable providers
+ *
+ * Default configuration:
+ * - Price data: Yahoo Finance (reliable, supports both stocks and crypto)
+ * - BTC dominance: CoinMarketCap (historical data) with fallback to CoinGecko
+ *
+ * @param config - Provider configuration
+ * @returns DataManager instance
+ */
+export function createDataManager(config?: {
+  priceProvider?: 'yahoo' | 'coingecko';
+  btcDominanceProvider?: 'yahoo' | 'coingecko' | 'coinmarketcap';
+  enableFallback?: boolean;
+}): DataManager {
+  return new DataManager({
+    priceProvider: config?.priceProvider || 'yahoo',
+    btcDominanceProvider: config?.btcDominanceProvider || 'coinmarketcap',
+    enableFallback: config?.enableFallback !== false,
+  });
 }
 
 /**
@@ -310,6 +338,14 @@ export function ema(values: number[], period: number): number[] {
  */
 export function clip(x: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, x));
+}
+
+/**
+ * Linear interpolation between two values
+ * lerp(a, b, t) = a + (b - a) * t
+ */
+export function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
 }
 
 /**
@@ -618,4 +654,88 @@ export async function calculateDCAAllocation(
   }
 
   return allocation;
+}
+
+/* ----------------- Crypto Regime Factors ----------------- */
+
+/**
+ * Compute crypto regime factors based on BTC dominance and market volatility.
+ * Provides granular factor hierarchy for different asset classes (BTC, ETH, SOL, small cap).
+ *
+ * @param date - Current date
+ * @param btcd - Current BTC dominance (%)
+ * @param ema7Btcd - 7-day EMA of BTC dominance
+ * @param ema30Btcd - 30-day EMA of BTC dominance
+ * @param marketVolZ - Z-score of market volatility
+ * @returns RegimeFactors containing individual factors and cash weight
+ */
+export function computeCryptoRegimeFactors({
+  date,
+  btcd,
+  ema7Btcd,
+  ema30Btcd,
+  marketVolZ,
+}: {
+  date: Date;
+  btcd: number; // current BTC dominance (%)
+  ema7Btcd: number;
+  ema30Btcd: number;
+  marketVolZ: number; // z-score of market vol
+}): RegimeFactors {
+  /* 1️⃣ BTCD signals */
+  const levelSignal = clip((btcd - 52.5) / 5, -2, 2);
+  const trendSignal = clip((ema7Btcd - ema30Btcd) / 1.5, -1, 1);
+
+  const regimeSignal = 0.7 * levelSignal + 0.3 * trendSignal;
+
+  /* 2️⃣ smooth regime */
+  const t = Math.tanh(regimeSignal / 2);
+
+  /* 3️⃣ BTC / ALT master factor */
+  const btcFactor = lerp(0.6, 1.8, (t + 1) / 2);
+  const altMasterFactor = 2.4 - btcFactor;
+
+  /* 4️⃣ Alt factor hierarchy */
+  const ethFactor = lerp(1.0, altMasterFactor, 0.6);
+  const solFactor = lerp(1.0, altMasterFactor, 0.8);
+  const smallFactor = lerp(1.0, altMasterFactor, 1.0);
+
+  /* 5️⃣ Cash allocation */
+  const cashWeight = clip(
+    0.05 + 0.04 * Math.abs(regimeSignal) + 0.06 * marketVolZ,
+    0.05,
+    0.35,
+  );
+
+  return {
+    date,
+    regimeSignal,
+    btcFactor,
+    ethFactor,
+    solFactor,
+    smallCapFactor: smallFactor,
+    cashWeight,
+  };
+}
+
+/**
+ * Map asset to its corresponding regime factor
+ */
+export function getAssetRegimeFactor(
+  asset: string,
+  regimeFactors: RegimeFactors,
+): number {
+  const symbol = asset.toUpperCase().replace('-USD', '');
+
+  if (symbol === 'BTC') {
+    return regimeFactors.btcFactor;
+  }
+  if (symbol === 'ETH') {
+    return regimeFactors.ethFactor;
+  }
+  if (symbol === 'SOL') {
+    return regimeFactors.solFactor;
+  }
+  // For other assets, use small cap factor
+  return regimeFactors.smallCapFactor;
 }

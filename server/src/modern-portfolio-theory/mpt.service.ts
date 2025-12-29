@@ -1,17 +1,20 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
-import { Allocation, Price } from './mpt.type';
+import { Allocation, BTCDomSignal, Price, RegimeFactors } from './mpt.type';
 import {
   calculateDCAAllocation,
   calculateLogReturns,
   calculateMeanVarianceScores,
   computeBTCDominanceSignal,
+  computeCryptoRegimeFactors,
+  createDataManager,
   fetchPrices,
   fromYahooSymbol,
+  getAssetRegimeFactor,
   isBTC,
   softmax,
   toYahooSymbol,
 } from './mpt.utils';
-import { PORTFOLIO_CONFIG } from './mpt.const';
+import { PORTFOLIO_CONFIG, START, END } from './mpt.const';
 
 @Injectable()
 export class MptService {
@@ -23,6 +26,9 @@ export class MptService {
     assets: string[],
     currentAssets: Record<string, number>,
     monthlyDca: number,
+    useBtcDominance = true,
+    cashWeight?: number,
+    currentBtcDominance?: number,
   ) {
     // Normalize asset symbols to Yahoo Finance format (e.g., "BTC" -> "BTC-USD")
     const normalizedAssets = assets.map(toYahooSymbol);
@@ -65,32 +71,53 @@ export class MptService {
     commonDates.sort((a, b) => a - b);
 
     // ===== FETCH BTC DOMINANCE DATA =====
-    const btcD = await fetchPrices('BTCD-USD');
-
-    // Map BTCD dates to their index in btcD array
+    let btcD: Price[] = [];
     const btcDIndexMap = new Map<number, number>();
-    for (let idx = 0; idx < btcD.length; idx++) {
-      btcDIndexMap.set(btcD[idx].date.getTime(), idx);
-    }
+    let validDates = commonDates;
 
-    const validDates = commonDates.filter((d) => btcDIndexMap.has(d));
+    if (useBtcDominance) {
+      // Use DataManager with CoinMarketCap for historical BTC dominance data
+      // CoinMarketCap provides true historical data (not just current value)
+      const dataManager = createDataManager({
+        priceProvider: 'yahoo',
+        btcDominanceProvider: 'coinmarketcap', // CoinMarketCap has historical data
+        enableFallback: true,
+      });
 
-    // Check if BTCD data is recent enough (within 30 days)
-    const latestDate = new Date(commonDates[commonDates.length - 1]);
-    const latestBtcDDate = btcD[btcD.length - 1]?.date;
-    const daysDiff = latestBtcDDate
-      ? Math.floor(
-          (latestDate.getTime() - latestBtcDDate.getTime()) /
-            (1000 * 60 * 60 * 24),
-        )
-      : Infinity;
+      btcD = await dataManager.fetchHistoricalBtcDominance(START, END);
 
-    if (daysDiff > 30) {
-      console.warn(
-        `Warning: BTC Dominance data is ${daysDiff} days old (from ${latestBtcDDate?.toISOString().split('T')[0]}). ` +
-          `Using available data up to ${latestBtcDDate?.toISOString().split('T')[0]}. ` +
-          `Consider updating the data source for more recent signals.`,
+      // Log provider info for debugging
+      const providerInfo = dataManager.getProviderInfo();
+      console.log(
+        `[MPT] Using ${providerInfo.btcDominanceProvider} for BTC dominance`,
       );
+
+      // Map BTCD dates to their index in btcD array
+      for (let idx = 0; idx < btcD.length; idx++) {
+        btcDIndexMap.set(btcD[idx].date.getTime(), idx);
+      }
+
+      validDates = commonDates.filter((d) => btcDIndexMap.has(d));
+
+      // Check if BTCD data is recent enough (within 30 days)
+      const latestDate = new Date(commonDates[commonDates.length - 1]);
+      const latestBtcDDate = btcD[btcD.length - 1]?.date;
+      const daysDiff = latestBtcDDate
+        ? Math.floor(
+            (latestDate.getTime() - latestBtcDDate.getTime()) /
+              (1000 * 60 * 60 * 24),
+          )
+        : Infinity;
+
+      if (daysDiff > 30) {
+        console.warn(
+          `Warning: BTC Dominance data is ${daysDiff} days old (from ${latestBtcDDate?.toISOString().split('T')[0]}). ` +
+            `Using available data up to ${latestBtcDDate?.toISOString().split('T')[0]}. ` +
+            `Consider updating the data source for more recent signals.`,
+        );
+      }
+    } else {
+      console.log('[MPT] BTC dominance signal disabled, using neutral weights');
     }
 
     // Calculate rolling window based on:
@@ -120,17 +147,19 @@ export class MptService {
     const allocations: Allocation[] = [];
 
     // Skip indices where btcD doesn't have enough history for zWindow/emaLong
-    const minBtcDIndex = Math.max(
-      PORTFOLIO_CONFIG.btcDominance.zWindow,
-      PORTFOLIO_CONFIG.btcDominance.emaLong,
-    );
+    const minBtcDIndex = useBtcDominance
+      ? Math.max(
+          PORTFOLIO_CONFIG.btcDominance.zWindow,
+          PORTFOLIO_CONFIG.btcDominance.emaLong,
+        )
+      : 0;
 
     for (let i = actualRollingDays; i < validDates.length; i++) {
       const currentDate = validDates[i];
-      const btcDIndex = btcDIndexMap.get(currentDate)!;
+      const btcDIndex = useBtcDominance ? btcDIndexMap.get(currentDate)! : 0;
 
-      // Skip if not enough BTCD history for signal calculation
-      if (btcDIndex < minBtcDIndex) {
+      // Skip if not enough BTCD history for signal calculation (only when using BTCD)
+      if (useBtcDominance && btcDIndex < minBtcDIndex) {
         continue;
       }
       const windowDates = validDates.slice(i - actualRollingDays + 1, i + 1);
@@ -172,19 +201,64 @@ export class MptService {
       });
 
       // ===== BTC DOMINANCE SIGNAL =====
-      const domSignal = computeBTCDominanceSignal(
-        btcD,
-        btcDIndex,
-        PORTFOLIO_CONFIG.btcDominance,
-      );
+      let domSignal: BTCDomSignal;
+      let regimeFactors: RegimeFactors | undefined;
+      if (useBtcDominance) {
+        // Full historical BTCD signal computation
+        domSignal = computeBTCDominanceSignal(
+          btcD,
+          btcDIndex,
+          PORTFOLIO_CONFIG.btcDominance,
+        );
+      } else if (currentBtcDominance !== undefined) {
+        // Use enhanced regime factors with current BTCD value
+        regimeFactors = computeCryptoRegimeFactors({
+          date: new Date(currentDate),
+          btcd: currentBtcDominance,
+          ema7Btcd: currentBtcDominance,
+          ema30Btcd: currentBtcDominance,
+          marketVolZ: 0,
+        });
 
-      // Apply factors dynamically
+        console.log(
+          `[MPT] Using current BTCD ${currentBtcDominance}% → regime signal ${regimeFactors.regimeSignal.toFixed(2)}, ` +
+            `BTC ${regimeFactors.btcFactor.toFixed(2)}, ETH ${regimeFactors.ethFactor.toFixed(2)}, ` +
+            `SOL ${regimeFactors.solFactor.toFixed(2)}, Small cap ${regimeFactors.smallCapFactor.toFixed(2)}, ` +
+            `Cash ${regimeFactors.cashWeight.toFixed(2)}`,
+        );
+
+        // Create BTCDomSignal for backward compatibility with cash weight logic
+        domSignal = {
+          date: regimeFactors.date,
+          signal: regimeFactors.regimeSignal,
+          btcFactor: regimeFactors.btcFactor,
+          altFactor: regimeFactors.smallCapFactor, // Use small cap as default alt
+          cashWeight: regimeFactors.cashWeight,
+        };
+      } else {
+        // Neutral signal when BTCD is disabled and no current value provided
+        domSignal = {
+          date: new Date(currentDate),
+          signal: 0,
+          btcFactor: 1,
+          altFactor: 1,
+          cashWeight: 0,
+        };
+      }
+
+      // Apply factors dynamically (use granular regime factors when available)
       const adjustedScores: Record<string, number> = {} as Record<
         string,
         number
       >;
       normalizedAssets.forEach((a, idx) => {
-        const factor = idx === 0 ? domSignal.btcFactor : domSignal.altFactor;
+        // Use granular regime factors if available, otherwise fall back to BTCDomSignal
+        let factor: number;
+        if (regimeFactors) {
+          factor = getAssetRegimeFactor(a, regimeFactors);
+        } else {
+          factor = idx === 0 ? domSignal.btcFactor : domSignal.altFactor;
+        }
         adjustedScores[a] = normalizedScoresMap[a] * factor;
       });
 
@@ -224,7 +298,11 @@ export class MptService {
       }
 
       // ===== APPLY CASH WEIGHT =====
-      const usdtWeight = domSignal.cashWeight;
+      // Use provided cashWeight if set, otherwise use BTCD-based cash weight
+      const usdtWeight =
+        cashWeight !== undefined
+          ? Math.max(0, Math.min(1, cashWeight)) // Clamp to [0, 1]
+          : domSignal.cashWeight;
       const risk = 1 - usdtWeight;
 
       // Build allocation object dynamically

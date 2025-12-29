@@ -13,7 +13,21 @@ export class MptController {
 
   @Post('dca')
   getDcaAllocation(@Body() req: DcaAllocationRequest) {
-    const { assets, currentAssets, monthlyDca } = req;
-    return this.mptService.getDcaAllocation(assets, currentAssets, monthlyDca);
+    const {
+      assets,
+      currentAssets,
+      monthlyDca,
+      useBtcDominance,
+      cashWeight,
+      currentBtcDominance,
+    } = req;
+    return this.mptService.getDcaAllocation(
+      assets,
+      currentAssets,
+      monthlyDca,
+      useBtcDominance,
+      cashWeight,
+      currentBtcDominance,
+    );
   }
 }

@@ -35,6 +35,22 @@ export type BTCDomSignal = {
   cashWeight: number;
 };
 
+/**
+ * Crypto regime factors based on BTC dominance and market volatility
+ * Provides granular factor hierarchy for different asset classes
+ */
+export type RegimeFactors = {
+  date: Date;
+  regimeSignal: number;
+
+  btcFactor: number;
+  ethFactor: number;
+  solFactor: number;
+  smallCapFactor: number;
+
+  cashWeight: number;
+};
+
 export type Asset = string;
 export type Prices = Record<Asset, number>;
 export type Holdings = Record<Asset, number>;
