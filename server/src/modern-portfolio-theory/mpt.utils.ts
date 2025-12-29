@@ -8,9 +8,10 @@ import {
   Price,
   Prices,
   RegimeFactors,
-  TargetWeights,
+  VNIndexSignal,
+  VNRegimeConfig,
 } from './mpt.type';
-import { DEFAULT_CONFIG, END, PORTFOLIO_CONFIG, START } from './mpt.const';
+import { DEFAULT_CONFIG, END, START } from './mpt.const';
 import { DataManager } from './providers';
 
 const yahoo = new YahooFinance({
@@ -21,11 +22,15 @@ const yahoo = new YahooFinance({
  * Legacy fetchPrices using Yahoo Finance directly
  * @deprecated Use DataManager instead for better provider support
  */
-export async function fetchPrices(symbol: string): Promise<Price[]> {
+export async function fetchPrices(
+  symbol: string,
+  start?: Date,
+  end?: Date,
+): Promise<Price[]> {
   console.log(`Downloading ${symbol}...`);
   const res = await yahoo.chart(symbol, {
-    period1: START,
-    period2: END,
+    period1: start || START,
+    period2: end || END,
     interval: '1d',
   });
 
@@ -359,11 +364,16 @@ export function isBTC(asset: string): boolean {
 /*
  * For computational efficiency, we use a simplified approach:
  * - Calculate individual Sharpe ratios
- * - Adjust for correlation with BTC (benchmark)
+ * - Adjust for correlation with base asset (benchmark)
  */
 export function calculateMeanVarianceScores(
   returnsMap: Record<string, number[]>,
-  config: typeof PORTFOLIO_CONFIG,
+  config: {
+    rollingWindow: number;
+    riskFreeRate: number;
+    softmaxTemperature: number;
+    [key: string]: any;
+  },
   assets: string[],
 ): Record<string, number> {
   const scores: Partial<Record<string, number>> = {};
@@ -379,37 +389,38 @@ export function calculateMeanVarianceScores(
   }
 
   // Adjustment for correlation (optional enhancement)
-  // Penalize assets highly correlated with BTC (less diversification benefit)
-  const btcAsset = assets[0]; // First asset is base (BTC)
-  const btcReturns = returnsMap[btcAsset];
+  // Penalize assets highly correlated with base asset (less diversification benefit)
+  const baseAsset = assets[0];
+  const baseReturns = returnsMap[baseAsset];
 
   for (const asset of assets) {
+    // Skip correlation adjustment for crypto assets that have special handling
     if (isBTC(asset)) continue;
 
     const assetReturns = returnsMap[asset];
 
     // Calculate correlation with base asset
-    const btcMean = mean(btcReturns);
+    const baseMean = mean(baseReturns);
     const assetMean = mean(assetReturns);
 
     let cov = 0;
-    let btcVar = 0;
+    let baseVar = 0;
     let assetVar = 0;
 
-    const n = Math.min(btcReturns.length, assetReturns.length);
+    const n = Math.min(baseReturns.length, assetReturns.length);
     for (let i = 0; i < n; i++) {
-      const btcDev = btcReturns[i] - btcMean;
+      const baseDev = baseReturns[i] - baseMean;
       const assetDev = assetReturns[i] - assetMean;
-      cov += btcDev * assetDev;
-      btcVar += btcDev * btcDev;
+      cov += baseDev * assetDev;
+      baseVar += baseDev * baseDev;
       assetVar += assetDev * assetDev;
     }
 
     cov /= n - 1;
-    btcVar /= n - 1;
+    baseVar /= n - 1;
     assetVar /= n - 1;
 
-    const corr = cov / (Math.sqrt(btcVar * assetVar) || 1e-8);
+    const corr = cov / (Math.sqrt(baseVar * assetVar) || 1e-8);
 
     // Penalize high correlation: reduce score by correlation factor
     scores[asset] = scores[asset]! * (1 - 0.5 * Math.abs(corr));
@@ -584,14 +595,20 @@ async function fetchLatestPrice(symbol: string): Promise<number> {
   return res.regularMarketPrice as number;
 }
 
-async function calculatePortfolioValue(holdings: Holdings, assets: string[]) {
+async function calculatePortfolioValue(
+  holdings: Holdings,
+  assets: string[],
+  cashAsset: string = 'USDT-USD',
+) {
   // Build prices object dynamically
   const prices: Prices = {
-    'USDT-USD': 1,
+    [cashAsset]: 1,
   } as Prices;
 
   for (const asset of assets) {
-    prices[asset] = await fetchLatestPrice(asset);
+    if (asset !== cashAsset) {
+      prices[asset] = await fetchLatestPrice(asset);
+    }
   }
 
   // Build values object dynamically
@@ -609,20 +626,23 @@ async function calculatePortfolioValue(holdings: Holdings, assets: string[]) {
 export async function calculateDCAAllocation(
   date: Date,
   holdings: Holdings,
-  targetWeights: TargetWeights,
+  targetAllocation: Allocation,
   monthlyDCA: number,
   _assets: string[],
+  cashAsset: string = 'USDT-USD',
 ): Promise<Allocation> {
-  const assets: Asset[] = [..._assets, 'USDT-USD'];
+  const assets: Asset[] = [..._assets, cashAsset];
 
   const { values: currentValues, total: totalCurrentValue } =
-    await calculatePortfolioValue(holdings, assets);
+    await calculatePortfolioValue(holdings, assets, cashAsset);
 
   const targetTotalValue = totalCurrentValue + monthlyDCA;
 
   const targetValues: Record<Asset, number> = {} as Record<Asset, number>;
   for (const asset of assets) {
-    targetValues[asset] = (targetWeights[asset] || 0) * targetTotalValue;
+    const weight =
+      typeof targetAllocation[asset] === 'number' ? targetAllocation[asset] : 0;
+    targetValues[asset] = weight * targetTotalValue;
   }
 
   const gaps: Record<Asset, number> = {} as Record<Asset, number>;
@@ -637,7 +657,7 @@ export async function calculateDCAAllocation(
 
   const allocation: Allocation = {
     date,
-    'USDT-USD': 0,
+    [cashAsset]: 0,
   } as Allocation;
 
   for (const asset of assets) {
@@ -645,7 +665,7 @@ export async function calculateDCAAllocation(
   }
 
   if (totalGap === 0) {
-    allocation['USDT-USD'] = monthlyDCA;
+    allocation[cashAsset] = monthlyDCA;
     return allocation;
   }
 
@@ -738,4 +758,187 @@ export function getAssetRegimeFactor(
   }
   // For other assets, use small cap factor
   return regimeFactors.smallCapFactor;
+}
+
+/* ----------------- Vietnam Stock Market Regime Detection ----------------- */
+
+/**
+ * Compute VN-Index regime signal for Vietnam stock market allocation.
+ * Similar to BTC dominance signal but adapted for Vietnam market characteristics.
+ *
+ * Economic rationale:
+ * - High positive signal: VN-Index strong → favor blue-chip stocks (banks, large caps)
+ * - Low negative signal: VN-Index weak/bearish → increase cash, defensive positioning
+ *
+ * @param data - VN-Index historical price data
+ * @param index - Current index in the data array
+ * @param config - Regime configuration
+ * @returns VNIndexSignal with factors for allocation adjustment
+ */
+export function computeVNIndexSignal(
+  data: Price[],
+  index: number,
+  config?: VNRegimeConfig,
+): VNIndexSignal {
+  const cfg = {
+    zWindow: 90,
+    emaShort: 20,
+    emaLong: 60,
+    alpha: 0.6,
+    beta: 0.4,
+    maxBlueChipFactor: 2.0,
+    minMidCapFactor: 0.5,
+    signalScaling: 'bounded' as const,
+    ...config,
+  };
+
+  const minIndex = Math.max(cfg.zWindow, cfg.emaLong);
+
+  if (index < minIndex) {
+    return {
+      date: data[index].date,
+      signal: 0,
+      blueChipFactor: 1,
+      midCapFactor: 1,
+      cashWeight: 0.1,
+    };
+  }
+
+  /* ================== Z-SCORE ==================
+   * Measures how extreme current VN-Index level is relative to history
+   * z > 0: Market above average → bullish, favor blue-chips
+   * z < 0: Market below average → bearish, defensive positioning
+   */
+  const window = data.slice(index - cfg.zWindow, index).map((d) => d.close);
+  const windowMean = mean(window);
+  const windowStd = std(window);
+  const z = (data[index].close - windowMean) / (windowStd || 1e-8);
+
+  /* ================== MOMENTUM ==================
+   * EMA crossover: short - long
+   * Positive: Market momentum upward → favor equities
+   * Negative: Market momentum downward → increase cash
+   */
+  const values = data.slice(0, index + 1).map((d) => d.close);
+  const emaS = ema(values, cfg.emaShort);
+  const emaL = ema(values, cfg.emaLong);
+  const momentum = emaS[emaS.length - 1] - emaL[emaL.length - 1];
+
+  /* ================== HYBRID SIGNAL ==================
+   * Combines mean-reversion (z-score) and trend (momentum)
+   * signal > 0: Bullish regime → overweight blue-chips
+   * signal < 0: Bearish regime → defensive
+   */
+  const signal = cfg.alpha * z + cfg.beta * momentum;
+
+  /* ================== FACTOR CALCULATION ==================
+   * Blue-chip factor: increases when signal is positive (bull market)
+   * Mid-cap factor: increases when signal is negative (rotation to value)
+   */
+  let blueChipFactor: number;
+  let midCapFactor: number;
+
+  switch (cfg.signalScaling) {
+    case 'linear': {
+      const clampedSignal = clip(signal, -2, 2);
+      const normalizedSignal = (clampedSignal + 2) / 4;
+      blueChipFactor =
+        cfg.minMidCapFactor +
+        normalizedSignal * (cfg.maxBlueChipFactor - cfg.minMidCapFactor);
+      midCapFactor =
+        cfg.maxBlueChipFactor -
+        normalizedSignal * (cfg.maxBlueChipFactor - cfg.minMidCapFactor);
+      break;
+    }
+
+    case 'bounded': {
+      const t = Math.tanh(signal / 2);
+      blueChipFactor =
+        cfg.minMidCapFactor +
+        ((t + 1) / 2) * (cfg.maxBlueChipFactor - cfg.minMidCapFactor);
+      midCapFactor =
+        cfg.maxBlueChipFactor -
+        ((t + 1) / 2) * (cfg.maxBlueChipFactor - cfg.minMidCapFactor);
+      break;
+    }
+
+    case 'exponential':
+      blueChipFactor = Math.exp(signal);
+      midCapFactor = Math.exp(-signal);
+      blueChipFactor = clip(
+        blueChipFactor,
+        cfg.minMidCapFactor,
+        cfg.maxBlueChipFactor,
+      );
+      midCapFactor = clip(
+        midCapFactor,
+        cfg.minMidCapFactor,
+        cfg.maxBlueChipFactor,
+      );
+      break;
+
+    default:
+      blueChipFactor = 1;
+      midCapFactor = 1;
+  }
+
+  /* ================== CASH WEIGHT ==================
+   * Dynamic risk management based on market regime
+   * - High positive/negative signal (extreme) → Increase cash
+   * - Signal near 0 (balanced) → Lower cash
+   */
+  const cashWeight = clip(0.05 + 0.06 * Math.abs(signal), 0.05, 0.25);
+
+  return {
+    date: data[index].date,
+    signal,
+    blueChipFactor,
+    midCapFactor,
+    cashWeight,
+  };
+}
+
+/**
+ * Helper to check if a Vietnam stock is considered blue-chip
+ * Blue-chips: VCB, BID, TCB, MBB, VHM, VIC, MWG, FPT, GAS, HPG
+ */
+export function isBlueChipStock(symbol: string): boolean {
+  const blueChips = [
+    'VCB',
+    'BID',
+    'TCB',
+    'MBB',
+    'VHM',
+    'VIC',
+    'MWG',
+    'FPT',
+    'GAS',
+    'HPG',
+    'POW',
+    'NVL',
+  ];
+  const normalized = symbol.toUpperCase().replace('.VN', '').replace('-VN', '');
+  return blueChips.includes(normalized);
+}
+
+/**
+ * Helper to convert Vietnam stock symbol to Yahoo Finance format
+ * e.g., "VCB" -> "VCB.VN"
+ */
+export function toVietnamSymbol(symbol: string): string {
+  if (symbol.endsWith('.VN')) {
+    return symbol;
+  }
+  return `${symbol}.VN`;
+}
+
+/**
+ * Helper to convert Yahoo Finance Vietnam symbol to short format
+ * e.g., "VCB.VN" -> "VCB"
+ */
+export function fromVietnamSymbol(symbol: string): string {
+  if (symbol.endsWith('.VN')) {
+    return symbol.replace('.VN', '');
+  }
+  return symbol;
 }

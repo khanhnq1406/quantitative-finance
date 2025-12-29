@@ -1,16 +1,13 @@
 export type Price = { date: Date; close: number };
 
 /**
- * Dynamic Allocation type that automatically includes all assets from ASSETS
- * plus USDT-USD for cash allocation.
- *
- * When adding a new asset to ASSETS, it will automatically appear in Allocation.
+ * Dynamic Allocation type for portfolio weights.
+ * Can include any asset as a key with numeric weight values.
+ * The date field represents when this allocation was calculated.
  */
 export type Allocation = {
   date: Date;
-  'USDT-USD': number;
-} & {
-  [K in string]: number;
+  [asset: string]: number | Date;
 };
 
 /**
@@ -55,3 +52,28 @@ export type Asset = string;
 export type Prices = Record<Asset, number>;
 export type Holdings = Record<Asset, number>;
 export type TargetWeights = Record<Asset, number>;
+
+/**
+ * Configuration for VN-Index Regime Signal (Vietnam market)
+ */
+export type VNRegimeConfig = {
+  zWindow?: number; // Window for z-score calculation (days)
+  emaShort?: number; // Short EMA period
+  emaLong?: number; // Long EMA period
+  alpha?: number; // Weight for z-score in hybrid signal
+  beta?: number; // Weight for momentum in hybrid signal
+  maxBlueChipFactor?: number; // Maximum blue-chip weight multiplier
+  minMidCapFactor?: number; // Minimum mid-cap weight multiplier
+  signalScaling?: 'linear' | 'bounded' | 'exponential'; // Scaling method
+};
+
+/**
+ * VN-Index Regime Signal for Vietnam stock market
+ */
+export type VNIndexSignal = {
+  date: Date;
+  signal: number;
+  blueChipFactor: number;
+  midCapFactor: number;
+  cashWeight: number;
+};

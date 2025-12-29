@@ -1,20 +1,36 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
-import { Allocation, BTCDomSignal, Price, RegimeFactors } from './mpt.type';
+import {
+  Allocation,
+  BTCDomSignal,
+  Price,
+  RegimeFactors,
+  VNIndexSignal,
+} from './mpt.type';
 import {
   calculateDCAAllocation,
   calculateLogReturns,
   calculateMeanVarianceScores,
   computeBTCDominanceSignal,
   computeCryptoRegimeFactors,
+  computeVNIndexSignal,
   createDataManager,
   fetchPrices,
   fromYahooSymbol,
+  fromVietnamSymbol,
   getAssetRegimeFactor,
   isBTC,
+  isBlueChipStock,
   softmax,
   toYahooSymbol,
+  toVietnamSymbol,
 } from './mpt.utils';
 import { PORTFOLIO_CONFIG, START, END } from './mpt.const';
+import {
+  VIETNAM_PORTFOLIO_CONFIG,
+  VIETNAM_START,
+  VIETNAM_END,
+  VN_INDEX_SYMBOL,
+} from './vietnam.const';
 
 @Injectable()
 export class MptService {
@@ -350,6 +366,347 @@ export class MptService {
 
     for (const asset of normalizedAssets) {
       const shortSymbol: string = fromYahooSymbol(asset);
+      result[shortSymbol] = dcaAction[asset] ?? 0;
+    }
+
+    return result;
+  }
+
+  /**
+   * Calculate DCA allocation for Vietnam stock market
+   * Uses VN-Index regime detection and mean-variance optimization
+   *
+   * @param assets - List of Vietnam stock symbols (e.g., ["VCB", "VHM", "MWG"])
+   * @param currentAssets - Current holdings in shares/units
+   * @param monthlyDca - Monthly DCA amount in VND
+   * @param useVnIndexRegime - Whether to use VN-Index regime signal (default: true)
+   * @param cashWeight - Optional fixed cash weight (0-1)
+   * @param currentVnIndex - Optional current VN-Index value
+   * @returns Allocation with VND cash and stock amounts
+   */
+  async getVietnamDcaAllocation(
+    assets: string[],
+    currentAssets: Record<string, number>,
+    monthlyDca: number,
+    useVnIndexRegime = true,
+    cashWeight?: number,
+    currentVnIndex?: number,
+  ) {
+    // Normalize asset symbols to Yahoo Finance format (e.g., "VCB" -> "VCB.VN")
+    const normalizedAssets = assets.map(toVietnamSymbol);
+    const normalizedCurrentAssets: Record<string, number> = {};
+    for (const [key, value] of Object.entries(currentAssets)) {
+      const normalizedKey: string = toVietnamSymbol(key);
+      normalizedCurrentAssets[normalizedKey] = value;
+    }
+
+    // Fetch prices for all assets
+    const prices: Record<string, Price[]> = {};
+    for (const a of normalizedAssets) {
+      try {
+        prices[a] = await fetchPrices(a, VIETNAM_START, VIETNAM_END);
+      } catch (err) {
+        console.log('err:', err);
+        throw new HttpException(
+          `Fetch ${a} prices failed`,
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
+    }
+
+    // Build price maps
+    const priceMap: Record<string, Map<number, number>> = {} as Record<
+      string,
+      Map<number, number>
+    >;
+    for (const a of normalizedAssets) {
+      priceMap[a] = new Map(prices[a].map((p) => [p.date.getTime(), p.close]));
+    }
+
+    // Get common dates across all assets
+    const baseAsset = normalizedAssets[0];
+    let commonDates = prices[baseAsset].map((p) => p.date.getTime());
+
+    for (const asset of normalizedAssets) {
+      commonDates = commonDates.filter((d) => priceMap[asset].has(d));
+    }
+
+    commonDates.sort((a, b) => a - b);
+
+    // Fetch VN-Index data for regime detection
+    let vnIndex: Price[] = [];
+    const vnIndexMap = new Map<number, number>();
+    let validDates = commonDates;
+
+    if (useVnIndexRegime) {
+      try {
+        vnIndex = await fetchPrices(
+          VN_INDEX_SYMBOL,
+          VIETNAM_START,
+          VIETNAM_END,
+        );
+        for (let idx = 0; idx < vnIndex.length; idx++) {
+          vnIndexMap.set(vnIndex[idx].date.getTime(), idx);
+        }
+
+        validDates = commonDates.filter((d) => vnIndexMap.has(d));
+
+        const latestDate = new Date(commonDates[commonDates.length - 1]);
+        const latestVnIndexDate = vnIndex[vnIndex.length - 1]?.date;
+        const daysDiff = latestVnIndexDate
+          ? Math.floor(
+              (latestDate.getTime() - latestVnIndexDate.getTime()) /
+                (1000 * 60 * 60 * 24),
+            )
+          : Infinity;
+
+        if (daysDiff > 7) {
+          console.warn(
+            `Warning: VN-Index data is ${daysDiff} days old (from ${latestVnIndexDate?.toISOString().split('T')[0]}).`,
+          );
+        }
+      } catch (err) {
+        console.warn(
+          'Failed to fetch VN-Index data, using neutral weights:',
+          err,
+        );
+        useVnIndexRegime = false;
+      }
+    }
+
+    // Calculate rolling window
+    const maxRequiredWindow = Math.max(
+      VIETNAM_PORTFOLIO_CONFIG.rollingWindow,
+      VIETNAM_PORTFOLIO_CONFIG.vnIndexRegime.zWindow,
+    );
+
+    const actualRollingDays = Math.min(
+      maxRequiredWindow,
+      Math.floor(validDates.length * 0.5),
+      validDates.length - 1,
+    );
+
+    if (validDates.length <= actualRollingDays) {
+      throw new Error(
+        `Not enough data: have ${validDates.length}, need ${
+          actualRollingDays + 1
+        }`,
+      );
+    }
+
+    // Rolling optimization
+    const allocations: Allocation[] = [];
+
+    const minVnIndexIndex = useVnIndexRegime
+      ? Math.max(
+          VIETNAM_PORTFOLIO_CONFIG.vnIndexRegime.zWindow,
+          VIETNAM_PORTFOLIO_CONFIG.vnIndexRegime.emaLong,
+        )
+      : 0;
+
+    for (let i = actualRollingDays; i < validDates.length; i++) {
+      const currentDate = validDates[i];
+      const vnIndexIndex = useVnIndexRegime ? vnIndexMap.get(currentDate)! : 0;
+
+      if (useVnIndexRegime && vnIndexIndex < minVnIndexIndex) {
+        continue;
+      }
+
+      const windowDates = validDates.slice(i - actualRollingDays + 1, i + 1);
+
+      // Calculate log returns
+      const returnsMap: Record<string, number[]> = {} as Record<
+        string,
+        number[]
+      >;
+
+      for (const a of normalizedAssets) {
+        const windowPrices: number[] = [];
+        for (const d of windowDates) {
+          windowPrices.push(priceMap[a].get(d)!);
+        }
+        returnsMap[a] = calculateLogReturns(windowPrices);
+      }
+
+      // Mean-variance scores
+      const scores = calculateMeanVarianceScores(
+        returnsMap,
+        VIETNAM_PORTFOLIO_CONFIG,
+        normalizedAssets,
+      );
+
+      // Softmax normalization
+      const scoreValues = normalizedAssets.map((a) => scores[a]);
+      const normalizedScores = softmax(
+        scoreValues,
+        VIETNAM_PORTFOLIO_CONFIG.softmaxTemperature,
+      );
+
+      const normalizedScoresMap: Record<string, number> = {} as Record<
+        string,
+        number
+      >;
+      normalizedAssets.forEach((a, idx) => {
+        normalizedScoresMap[a] = normalizedScores[idx];
+      });
+
+      // VN-Index regime signal
+      let vnSignal: VNIndexSignal;
+
+      if (useVnIndexRegime) {
+        vnSignal = computeVNIndexSignal(
+          vnIndex,
+          vnIndexIndex,
+          VIETNAM_PORTFOLIO_CONFIG.vnIndexRegime,
+        );
+      } else if (currentVnIndex !== undefined) {
+        // Use current VN-Index value for simple z-score calculation
+        const windowSize = 90;
+        const windowStart = Math.max(0, vnIndex.length - windowSize);
+        const windowValues = vnIndex
+          .slice(windowStart, vnIndex.length)
+          .map((v) => v.close);
+        const windowMean =
+          windowValues.reduce((a, b) => a + b, 0) / windowValues.length;
+        const windowStd =
+          windowValues
+            .map((v) => (v - windowMean) ** 2)
+            .reduce((a, b) => a + b, 0) /
+          (windowValues.length - 1);
+        const z =
+          (currentVnIndex - windowMean) / (Math.sqrt(windowStd) || 1e-8);
+
+        vnSignal = {
+          date: new Date(currentDate),
+          signal: z,
+          blueChipFactor: z > 0 ? 1.5 : 0.8,
+          midCapFactor: z > 0 ? 0.8 : 1.2,
+          cashWeight: 0.1 + 0.05 * Math.abs(z),
+        };
+      } else {
+        // Neutral signal
+        vnSignal = {
+          date: new Date(currentDate),
+          signal: 0,
+          blueChipFactor: 1,
+          midCapFactor: 1,
+          cashWeight: 0.1,
+        };
+      }
+
+      // Apply factors based on stock type
+      const adjustedScores: Record<string, number> = {} as Record<
+        string,
+        number
+      >;
+      normalizedAssets.forEach((a) => {
+        const factor = isBlueChipStock(a)
+          ? vnSignal.blueChipFactor
+          : vnSignal.midCapFactor;
+        adjustedScores[a] = normalizedScoresMap[a] * factor;
+      });
+
+      // Renormalize after applying factors
+      const adjustedValues = normalizedAssets.map((a) => adjustedScores[a]);
+      const finalRiskWeights = softmax(
+        adjustedValues,
+        VIETNAM_PORTFOLIO_CONFIG.softmaxTemperature,
+      );
+
+      const finalWeights: Record<string, number> = {} as Record<string, number>;
+      normalizedAssets.forEach((a, idx) => {
+        finalWeights[a] = finalRiskWeights[idx];
+      });
+
+      // Enforce minimum blue-chip weight
+      const minBlueChipWeight = VIETNAM_PORTFOLIO_CONFIG.minBlueChipWeight ?? 0;
+
+      if (minBlueChipWeight > 0) {
+        const blueChips = normalizedAssets.filter((a) => isBlueChipStock(a));
+        if (blueChips.length > 0) {
+          let totalBlueChipWeight = 0;
+          for (const asset of blueChips) {
+            totalBlueChipWeight += finalWeights[asset];
+          }
+
+          if (totalBlueChipWeight < minBlueChipWeight) {
+            // Scale up blue-chip weights
+            const scale = minBlueChipWeight / totalBlueChipWeight;
+            for (const asset of blueChips) {
+              finalWeights[asset] *= scale;
+            }
+
+            // Scale down non-blue-chip weights
+            const totalOtherWeight = normalizedAssets
+              .filter((a) => !isBlueChipStock(a))
+              .reduce((sum, a) => sum + finalWeights[a], 0);
+
+            if (totalOtherWeight > 0) {
+              const otherScale = (1 - minBlueChipWeight) / totalOtherWeight;
+              for (const asset of normalizedAssets) {
+                if (!isBlueChipStock(asset)) {
+                  finalWeights[asset] *= otherScale;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Apply cash weight
+      const vndWeight =
+        cashWeight !== undefined
+          ? Math.max(0, Math.min(1, cashWeight))
+          : vnSignal.cashWeight;
+      const risk = 1 - vndWeight;
+
+      // Build allocation object
+      const allocation: Allocation = {
+        date: new Date(validDates[i]),
+        VND: vndWeight,
+      } as Allocation;
+
+      normalizedAssets.forEach((asset) => {
+        allocation[asset] = finalWeights[asset] * risk;
+      });
+
+      allocations.push(allocation);
+
+      // Validation
+      let totalWeight = vndWeight;
+      for (const asset of normalizedAssets) {
+        totalWeight += finalWeights[asset] * risk;
+      }
+
+      if (Math.abs(totalWeight - 1.0) > 0.001) {
+        console.warn(
+          `Warning at ${new Date(validDates[i]).toISOString().split('T')[0]}: ` +
+            `Weights sum to ${totalWeight.toFixed(6)}, expected 1.0`,
+        );
+      }
+    }
+
+    // Get latest allocation
+    const latest = allocations[allocations.length - 1];
+
+    // Calculate DCA action with VND as cash asset
+    const dcaAction = await calculateDCAAllocation(
+      latest.date,
+      normalizedCurrentAssets,
+      latest,
+      monthlyDca,
+      normalizedAssets,
+      'VND',
+    );
+
+    // Convert response back to short format
+    const result: Record<string, number | Date> = {
+      date: latest.date,
+      VND: dcaAction['VND'] ?? 0,
+    } as Record<string, number | Date>;
+
+    for (const asset of normalizedAssets) {
+      const shortSymbol: string = fromVietnamSymbol(asset);
       result[shortSymbol] = dcaAction[asset] ?? 0;
     }
 
