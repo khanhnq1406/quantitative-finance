@@ -314,9 +314,10 @@ export function clip(x: number, min: number, max: number): number {
 
 /**
  * Helper to check if an asset is BTC (the base asset)
+ * Handles both short format ("BTC") and Yahoo format ("BTC-USD")
  */
 export function isBTC(asset: string): boolean {
-  return asset === 'BTC-USD';
+  return asset === 'BTC-USD' || asset === 'BTC';
 }
 
 /*
@@ -511,10 +512,32 @@ export function computeBTCDominanceSignal(
 }
 
 /**
- * Helper to get asset name from symbol (e.g., "BTC-USD" -> "BTC")
+ * Convert short symbol to Yahoo Finance format (e.g., "BTC" -> "BTC-USD")
+ * If already in Yahoo format, return as-is
+ */
+export function toYahooSymbol(symbol: string): string {
+  if (symbol.endsWith('-USD')) {
+    return symbol;
+  }
+  return `${symbol}-USD`;
+}
+
+/**
+ * Convert Yahoo Finance symbol to short format (e.g., "BTC-USD" -> "BTC")
+ * If already short format, return as-is
+ */
+export function fromYahooSymbol(symbol: string): string {
+  if (symbol.endsWith('-USD')) {
+    return symbol.replace('-USD', '');
+  }
+  return symbol;
+}
+
+/**
+ * Helper to get asset name from symbol (returns short format)
  */
 export function getAssetName(symbol: string): string {
-  return symbol.replace('-USD', '');
+  return fromYahooSymbol(symbol);
 }
 
 async function fetchLatestPrice(symbol: string): Promise<number> {
@@ -528,21 +551,18 @@ async function fetchLatestPrice(symbol: string): Promise<number> {
 async function calculatePortfolioValue(holdings: Holdings, assets: string[]) {
   // Build prices object dynamically
   const prices: Prices = {
-    USDT: 1,
+    'USDT-USD': 1,
   } as Prices;
 
   for (const asset of assets) {
-    const assetName = asset.replace('-USD', '');
-    prices[assetName] = await fetchLatestPrice(asset);
+    prices[asset] = await fetchLatestPrice(asset);
   }
 
   // Build values object dynamically
   const values = {} as Record<Asset, number>;
   for (const asset of assets) {
-    const assetName = asset.replace('-USD', '');
-    values[assetName] = (holdings[assetName] || 0) * prices[assetName];
+    values[asset] = (holdings[asset] || 0) * prices[asset];
   }
-  values.USDT = holdings.USDT;
 
   // Calculate total
   const total = Object.values(values).reduce((sum, v) => sum + v, 0);
@@ -557,10 +577,7 @@ export async function calculateDCAAllocation(
   monthlyDCA: number,
   _assets: string[],
 ): Promise<Allocation> {
-  const assets: Asset[] = [
-    ..._assets.map((a: (typeof _assets)[number]) => a.replace('-USD', '')),
-    'USDT-USD',
-  ];
+  const assets: Asset[] = [..._assets, 'USDT-USD'];
 
   const { values: currentValues, total: totalCurrentValue } =
     await calculatePortfolioValue(holdings, assets);
@@ -584,16 +601,15 @@ export async function calculateDCAAllocation(
 
   const allocation: Allocation = {
     date,
-    USDT: 0,
+    'USDT-USD': 0,
   } as Allocation;
 
   for (const asset of assets) {
-    const assetName = asset.replace('-USD', '');
-    allocation[assetName] = 0;
+    allocation[asset] = 0;
   }
 
   if (totalGap === 0) {
-    allocation.USDT = monthlyDCA;
+    allocation['USDT-USD'] = monthlyDCA;
     return allocation;
   }
 

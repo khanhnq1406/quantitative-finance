@@ -2,7 +2,7 @@ import { Body, Controller, Get, Post } from '@nestjs/common';
 import { MptService } from './mpt.service';
 import { DcaAllocationRequest } from './mpt.dto';
 
-@Controller('modern-portfolio-theory')
+@Controller('mpt')
 export class MptController {
   constructor(private readonly mptService: MptService) {}
 
@@ -13,6 +13,7 @@ export class MptController {
 
   @Post('dca')
   getDcaAllocation(@Body() req: DcaAllocationRequest) {
-    return this.mptService.getDcaAllocation(req.assets);
+    const { assets, currentAssets, monthlyDca } = req;
+    return this.mptService.getDcaAllocation(assets, currentAssets, monthlyDca);
   }
 }

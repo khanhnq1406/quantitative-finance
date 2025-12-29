@@ -2,13 +2,13 @@ export type Price = { date: Date; close: number };
 
 /**
  * Dynamic Allocation type that automatically includes all assets from ASSETS
- * plus USDT for cash allocation.
+ * plus USDT-USD for cash allocation.
  *
  * When adding a new asset to ASSETS, it will automatically appear in Allocation.
  */
 export type Allocation = {
   date: Date;
-  USDT: number;
+  'USDT-USD': number;
 } & {
   [K in string]: number;
 };

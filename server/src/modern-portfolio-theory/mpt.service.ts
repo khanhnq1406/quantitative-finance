@@ -6,9 +6,10 @@ import {
   calculateMeanVarianceScores,
   computeBTCDominanceSignal,
   fetchPrices,
-  getAssetName,
+  fromYahooSymbol,
   isBTC,
   softmax,
+  toYahooSymbol,
 } from './mpt.utils';
 import { PORTFOLIO_CONFIG } from './mpt.const';
 
@@ -18,9 +19,21 @@ export class MptService {
     return 'Hello World!';
   }
 
-  async getDcaAllocation(assets: string[]) {
+  async getDcaAllocation(
+    assets: string[],
+    currentAssets: Record<string, number>,
+    monthlyDca: number,
+  ) {
+    // Normalize asset symbols to Yahoo Finance format (e.g., "BTC" -> "BTC-USD")
+    const normalizedAssets = assets.map(toYahooSymbol);
+    const normalizedCurrentAssets: Record<string, number> = {};
+    for (const [key, value] of Object.entries(currentAssets)) {
+      const normalizedKey: string = toYahooSymbol(key);
+      normalizedCurrentAssets[normalizedKey] = value;
+    }
+
     const prices: Record<string, Price[]> = {};
-    for (const a of assets) {
+    for (const a of normalizedAssets) {
       try {
         prices[a] = await fetchPrices(a);
       } catch (err) {
@@ -31,22 +44,21 @@ export class MptService {
         );
       }
     }
-
     // ===== BUILD PRICE MAPS =====
     const priceMap: Record<string, Map<number, number>> = {} as Record<
       string,
       Map<number, number>
     >;
-    for (const a of assets) {
+    for (const a of normalizedAssets) {
       priceMap[a] = new Map(prices[a].map((p) => [p.date.getTime(), p.close]));
     }
 
     // ===== COMMON DATES =====
-    const baseAsset = assets[0];
+    const baseAsset = normalizedAssets[0];
     let commonDates = prices[baseAsset].map((p) => p.date.getTime());
 
     // Filter to include only dates present in all assets
-    for (const asset of assets) {
+    for (const asset of normalizedAssets) {
       commonDates = commonDates.filter((d) => priceMap[asset].has(d));
     }
 
@@ -62,6 +74,25 @@ export class MptService {
     }
 
     const validDates = commonDates.filter((d) => btcDIndexMap.has(d));
+
+    // Check if BTCD data is recent enough (within 30 days)
+    const latestDate = new Date(commonDates[commonDates.length - 1]);
+    const latestBtcDDate = btcD[btcD.length - 1]?.date;
+    const daysDiff = latestBtcDDate
+      ? Math.floor(
+          (latestDate.getTime() - latestBtcDDate.getTime()) /
+            (1000 * 60 * 60 * 24),
+        )
+      : Infinity;
+
+    if (daysDiff > 30) {
+      console.warn(
+        `Warning: BTC Dominance data is ${daysDiff} days old (from ${latestBtcDDate?.toISOString().split('T')[0]}). ` +
+          `Using available data up to ${latestBtcDDate?.toISOString().split('T')[0]}. ` +
+          `Consider updating the data source for more recent signals.`,
+      );
+    }
+
     // Calculate rolling window based on:
     // 1. Config window
     // 2. Available data
@@ -110,7 +141,7 @@ export class MptService {
         number[]
       >;
 
-      for (const a of assets) {
+      for (const a of normalizedAssets) {
         const windowPrices: number[] = [];
         for (const d of windowDates) {
           windowPrices.push(priceMap[a].get(d)!);
@@ -122,11 +153,11 @@ export class MptService {
       const scores = calculateMeanVarianceScores(
         returnsMap,
         PORTFOLIO_CONFIG,
-        assets,
+        normalizedAssets,
       );
 
       // ===== SOFTMAX NORMALIZATION =====
-      const scoreValues = assets.map((a) => scores[a]);
+      const scoreValues = normalizedAssets.map((a) => scores[a]);
       const normalizedScores = softmax(
         scoreValues,
         PORTFOLIO_CONFIG.softmaxTemperature,
@@ -136,7 +167,7 @@ export class MptService {
         string,
         number
       >;
-      assets.forEach((a, idx) => {
+      normalizedAssets.forEach((a, idx) => {
         normalizedScoresMap[a] = normalizedScores[idx];
       });
 
@@ -152,20 +183,20 @@ export class MptService {
         string,
         number
       >;
-      assets.forEach((a, idx) => {
+      normalizedAssets.forEach((a, idx) => {
         const factor = idx === 0 ? domSignal.btcFactor : domSignal.altFactor;
         adjustedScores[a] = normalizedScoresMap[a] * factor;
       });
 
       // Renormalize after applying factors
-      const adjustedValues = assets.map((a) => adjustedScores[a]);
+      const adjustedValues = normalizedAssets.map((a) => adjustedScores[a]);
       const finalRiskWeights = softmax(
         adjustedValues,
         PORTFOLIO_CONFIG.softmaxTemperature,
       );
 
       const finalWeights: Record<string, number> = {} as Record<string, number>;
-      assets.forEach((a, idx) => {
+      normalizedAssets.forEach((a, idx) => {
         finalWeights[a] = finalRiskWeights[idx];
       });
 
@@ -177,14 +208,14 @@ export class MptService {
 
         // Reduce other assets proportionally
         let otherTotal = 0;
-        for (const asset of assets) {
+        for (const asset of normalizedAssets) {
           if (!isBTC(asset)) {
             otherTotal += finalWeights[asset];
           }
         }
 
         if (otherTotal > 0) {
-          for (const asset of assets) {
+          for (const asset of normalizedAssets) {
             if (!isBTC(asset)) {
               finalWeights[asset] *= (1 - minBtcWeight) / otherTotal;
             }
@@ -199,18 +230,18 @@ export class MptService {
       // Build allocation object dynamically
       const allocation: Allocation = {
         date: new Date(validDates[i]),
-        USDT: usdtWeight,
+        'USDT-USD': usdtWeight,
       } as Allocation;
 
-      assets.forEach((asset) => {
-        allocation[getAssetName(asset)] = finalWeights[asset] * risk;
+      normalizedAssets.forEach((asset) => {
+        allocation[asset] = finalWeights[asset] * risk;
       });
 
       allocations.push(allocation);
 
       // Validation - sum all weights
       let totalWeight = usdtWeight;
-      for (const asset of assets) {
+      for (const asset of normalizedAssets) {
         totalWeight += finalWeights[asset] * risk;
       }
 
@@ -223,23 +254,27 @@ export class MptService {
     }
     // ===== LATEST ALLOCATION =====
     const latest = allocations[allocations.length - 1];
-
     // ===== DCA ACTION =====
-    const currentAsset: Record<string, number> = {
-      BTC: 1,
-      USDT: 179.2,
-    } as Record<string, number>;
-
-    const monthlyDCA = 150;
-
     const dcaAction = await calculateDCAAllocation(
       latest.date,
-      currentAsset,
+      normalizedCurrentAssets,
       latest,
-      monthlyDCA,
-      assets,
+      monthlyDca,
+      normalizedAssets,
     );
 
-    return dcaAction;
+    // Convert response back to short format (e.g., "BTC-USD" -> "BTC")
+    // Return current date instead of historical date for the response
+    const result: Record<string, number | Date> = {
+      date: latest.date,
+      USDT: dcaAction['USDT-USD'] ?? 0,
+    } as Record<string, number | Date>;
+
+    for (const asset of normalizedAssets) {
+      const shortSymbol: string = fromYahooSymbol(asset);
+      result[shortSymbol] = dcaAction[asset] ?? 0;
+    }
+
+    return result;
   }
 }
